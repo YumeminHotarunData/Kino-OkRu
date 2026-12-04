@@ -2,6 +2,13 @@
 // Películas, series completas y eventos WWE en español latino y subtitulados.
 // author: Hotaru Yume — creator: hotaruyume
 //
+// v1.2.6
+// - Home vacío arreglado: OK.ru cambió el marcado de las tarjetas de video
+//   (ya no existen tsid="movie-card" ni alt= en las miniaturas). Ahora se
+//   leen las tarjetas actuales (video-card js-movie-card, data-id, title=),
+//   el JSON de video-search-result (data-props) y, si la página GET no trae
+//   resultados, se pide el bloque de búsqueda por POST como hace la web.
+//
 // v1.2.5
 // - kino-plugin.json: hints de settings recortados a ≤80 caracteres
 //   (Kino rechazaba el manifiesto con «error en settings»).
@@ -201,11 +208,13 @@ async function fetchOk(url, options) {
   const headers = Object.assign({}, HEADERS, opts.headers || {});
   const cookie = sessionCookie();
   if (cookie) headers.Cookie = cookie;
-  return kino.fetch(url, {
+  const fetchOptions = {
     method: opts.method || "GET",
     headers: headers,
     timeoutMs: opts.timeoutMs || T_PAGE_LONG,
-  });
+  };
+  if (opts.body) fetchOptions.body = opts.body;
+  return kino.fetch(url, fetchOptions);
 }
 
 /* ─────────────── caché de filas de Inicio ───────────────
@@ -312,9 +321,113 @@ async function loadMetadata(id) {
 
 /* ─────────────── resultados de búsqueda ─────────────── */
 
+// Tarjetas de video de OK.ru (marcado actual):
+// <div class="video-card js-movie-card ..." data-id="...">
+//   <a class="video-card_lk" href="/video/ID">
+//     <img class="video-card_img" src="https://i.mycdn.me/videoPreview?...">
+//   <a class="video-card_n" title="Título">Título</a>
+//   <div class="video-card_duration">1:23:45</div>
+// El título ya no va en alt= y las tarjetas ya no traen tsid="movie-card":
+// por eso el Home salía vacío. Se acepta también el id desde el enlace.
+function cardBlockTitle(block) {
+  const tm =
+    block.match(/class="[^"]*video-card_n[^"]*"[^>]*\btitle="([^"]+)"/) ||
+    block.match(/class="[^"]*video-card_n[^"]*"[^>]*>([\s\S]{0,400}?)<\/a>/);
+  if (!tm) return "";
+  return cleanText(decodeEntities(tm[1]));
+}
+
+function cardBlockPoster(block) {
+  const img = block.match(/<img\b[^>]*class="[^"]*video-card_img[^"]*"[^>]*>/);
+  let src = img ? img[0].match(/(?:data-poster-src|src)="(https:[^"]+)"/) : null;
+  if (!src) {
+    const anyImg = block.match(/<img\b[^>]*src="(https:[^"]*(?:mycdn|okcdn|videoPreview)[^"]*)"/);
+    src = anyImg;
+  }
+  return src ? decodeEntities(src[1]) : "";
+}
+
+function videoCardItemsFromHtml(html) {
+  const items = [];
+  const seen = Object.create(null);
+  const re = /<div\b[^>]*class="[^"]*\bvideo-card\b[^"]*"[^>]*>/g;
+  let m;
+  while ((m = re.exec(html)) !== null) {
+    const tag = m[0];
+    const idm = tag.match(/data-id="(\d{4,})"/);
+    const block = html.slice(m.index, m.index + 3000);
+    const linkId = !idm ? (block.match(/video-card_lk"[^>]*href="[^"]*\/(?:video|live)\/(\d{4,})/) || [])[1] : null;
+    const id = idm ? idm[1] : linkId;
+    if (!id) continue;
+    if (seen[id]) continue;
+    seen[id] = true;
+    const title = cardBlockTitle(block);
+    if (!title || isAdTitle(title)) continue;
+    const durM = block.match(/video-card_duration[^>]*>\s*([0-9:]+)\s*</);
+    items.push(makeItem(id, title, cardBlockPoster(block), parseDuration(durM ? durM[1] : "")));
+    if (items.length >= 120) break;
+  }
+  return items;
+}
+
+// La búsqueda actual entrega los resultados en un componente
+// <video-search-result data-props="{JSON escapado}">. Aquí se lee ese JSON
+// y se extraen los videos sin depender del HTML: es la vía más estable.
+function collectVideoEntries(node, out, seen) {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i++) collectVideoEntries(node[i], out, seen);
+    return;
+  }
+  const movie = node.movie || null;
+  if (movie && /^\d{4,}$/.test(String(movie.id))) {
+    const title = cleanText(String(movie.title || node.name || ""));
+    if (title && !seen["m" + movie.id] && !isAdTitle(title)) {
+      seen["m" + movie.id] = true;
+      const th = movie.thumbnail || {};
+      const poster = th.big || th.small || movie.imageUrl || node.imageUrl || "";
+      const secs = Number(movie.duration);
+      out.push(makeItem(String(movie.id), title, poster, isFinite(secs) ? secs : 0));
+    }
+  }
+  for (const k in node) collectVideoEntries(node[k], out, seen);
+}
+
+function itemsFromDataProps(html) {
+  const out = [];
+  const seen = Object.create(null);
+  const marker = 'data-props="';
+  let at = html.indexOf(marker);
+  while (at >= 0) {
+    const start = at + marker.length;
+    const end = html.indexOf('"', start);
+    if (end > start) {
+      try {
+        collectVideoEntries(JSON.parse(decodeEntities(html.slice(start, end))), out, seen);
+      } catch (e) {
+        // JSON truncado o distinto: se ignora este bloque
+      }
+    }
+    at = end > start ? html.indexOf(marker, end) : html.indexOf(marker, start);
+  }
+  return out;
+}
+
 function cardsFromSearchPage(html) {
   const items = [];
   const seen = Object.create(null);
+  function addBatch(batch) {
+    for (let i = 0; i < (batch || []).length; i++) {
+      const it = batch[i];
+      if (!it || !it.ref || seen[it.ref]) continue;
+      seen[it.ref] = true;
+      items.push(it);
+    }
+  }
+  addBatch(itemsFromDataProps(html));
+  addBatch(videoCardItemsFromHtml(html));
+  if (items.length) return items;
+  // Respaldo: marcador antiguo (tsid="movie-card" + alt=) por si OK vuelve atrás.
   const marker = 'tsid="movie-card"';
   let at = html.indexOf(marker);
   while (at >= 0) {
@@ -331,17 +444,11 @@ function cardsFromSearchPage(html) {
     if (!title || isAdTitle(title)) continue;
     const posterM =
       after.match(/(?:data-poster-src|src)="(https:\/\/[^"]+videoPreview[^"]*)"/) ||
-      after.match(/(?:data-poster-src|src)="(https:\/\/[^"]+okcdn[^"]*)"/);
+      after.match(/(?:data-poster-src|src)="(https:\/\/[^"]+okcdn[^"]*)"/) ||
+      after.match(/(?:data-poster-src|src)="(https:\/\/[^"]+mycdn[^"]*)"/);
     const durM = after.match(/video-card_duration[^>]*>\s*([0-9:]+)\s*</);
     seen[id] = true;
-    items.push(
-      makeItem(
-        id,
-        title,
-        posterM ? decodeEntities(posterM[1]) : "",
-        parseDuration(durM ? durM[1] : "")
-      )
-    );
+    items.push(makeItem(id, title, posterM ? decodeEntities(posterM[1]) : "", parseDuration(durM ? durM[1] : "")));
   }
   return items;
 }
@@ -413,7 +520,12 @@ function makeItem(id, title, poster, seconds) {
   return item;
 }
 
+// Token público del cliente web de OK.ru para los POST tipo GWT.
+const GWT_REQUESTED = "9579ea2eT1774883610506";
+
 // Un pedido de página de búsqueda: timeouts cortos, un reintento corto.
+// GET primero; si la página no trae tarjetas (OK hoy suele renderizar la
+// búsqueda en el cliente), se pide el bloque por POST como hace la web.
 async function searchPage(query, timeoutMs) {
   const t = timeoutMs || T_PAGE;
   const url = BASE + "/video/search/" + encodeURIComponent(query);
@@ -428,11 +540,31 @@ async function searchPage(query, timeoutMs) {
     try {
       res = await fetchOk(url, { timeoutMs: Math.min(t, 8000) });
     } catch (e2) {
-      return [];
+      res = null;
     }
-    if (!res || !res.ok) return [];
   }
-  return cardsFromSearchPage(unescapeJsonText(decodeEntities(res.text())));
+  let items = res && res.ok ? cardsFromSearchPage(unescapeJsonText(decodeEntities(res.text()))) : [];
+  if (items.length) return items;
+  try {
+    const post = await fetchOk(
+      BASE + "/video/search?st.cmd=video&st.psft=showcase&st.m=SEARCH&st.ft=search&st.fuvh=on&st.furl=%2Fvideo%2Fshowcase&cmd=VideoContentBlock",
+      {
+        method: "POST",
+        timeoutMs: Math.min(t, 6000),
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          "X-Requested-With": "XMLHttpRequest",
+        },
+        body: "st.v.sq=" + encodeURIComponent(query) + "&gwt.requested=" + GWT_REQUESTED,
+      }
+    );
+    if (post && post.ok) {
+      items = cardsFromSearchPage(unescapeJsonText(decodeEntities(post.text())));
+    }
+  } catch (e3) {
+    // sin resultados por POST: se devuelve lo que haya
+  }
+  return items;
 }
 
 function cursorPage(cursor) {
